@@ -327,9 +327,8 @@ static std::vector<int> array_indices_from_position(AstNode *mem, const std::vec
 
 	std::vector<int> indices(num_dims);
 	for (int d = 0; d < num_dims; d++) {
-		int low = mem->dimensions[d].range_right;
-		int high = low + mem->dimensions[d].range_width - 1;
-		indices[d] = mem->dimensions[d].range_swapped ? (low + position[d]) : (high - position[d]);
+		const dimension_t &dim = mem->dimensions[d];
+		indices[d] = dim.index(dim.range_width - 1 - position[d]);
 	}
 	return indices;
 }
@@ -970,6 +969,19 @@ static void mark_auto_nosync(AstNode *block, const AstNode *wire)
 	block->set_attribute(auto_nosync_prefix + wire->str, AstNode::mkconst_int(block->location, 1, false));
 }
 
+static void remap_id2ast(AstNode *node, const dict<AstNode*, AstNode*, hashlib::hash_ptr_ops> &remap)
+{
+	if (node->id2ast) {
+		auto it = remap.find(node->id2ast);
+		if (it != remap.end())
+			node->id2ast = it->second;
+	}
+	for (auto &child : node->children)
+		remap_id2ast(child.get(), remap);
+	for (auto &[_, attr] : node->attributes)
+		remap_id2ast(attr.get(), remap);
+}
+
 // block names can be prefixed with an explicit scope during elaboration
 static bool is_autonamed_block(const std::string &str) {
 	size_t last_dot = str.rfind('.');
@@ -1319,6 +1331,8 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 				}
 			}
 		}
+		dict<AstNode*, AstNode*, hashlib::hash_ptr_ops> merged_wires = {};
+		std::vector<std::unique_ptr<AstNode>> erased_wires = {};
 		for (size_t i = 0; i < children.size(); i++) {
 			AstNode* node = children[i].get();
 
@@ -1373,6 +1387,8 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 					for (auto &it : node->attributes) {
 						first_node->set_attribute(it.first, it.second->clone());
 					}
+					merged_wires[node] = first_node;
+					erased_wires.push_back(std::move(children[i]));
 					children.erase(children.begin()+(i--));
 					did_something = true;
 					continue;
@@ -1401,8 +1417,12 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 				}
 			}
 		}
+		if (!merged_wires.empty()) {
+			remap_id2ast(this, merged_wires);
+			erased_wires.clear();
+		}
 		for (size_t i = 0; i < children.size(); i++) {
-			auto& node = children[i];
+			AstNode *node = children[i].get();
 			if (node->type == AST_PARAMETER || node->type == AST_LOCALPARAM || node->type == AST_WIRE || node->type == AST_AUTOWIRE || node->type == AST_MEMORY || node->type == AST_TYPEDEF)
 				while (node->simplify(true, 1, -1, false))
 					did_something = true;
@@ -1689,6 +1709,8 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 
 	case AST_PARAMETER:
 	case AST_LOCALPARAM:
+		if (children.empty() || (children.size() == 1 && (children[0]->type == AST_RANGE || children[0]->type == AST_WIRETYPE)))
+			input_error("Parameter `%s' has no default value and has not been overridden!\n", str);
 		// if parameter is implicit type which is the typename of a struct or union,
 		// save information about struct in wiretype attribute
 		if (children[0]->type == AST_IDENTIFIER && current_scope.count(children[0]->str) > 0) {
@@ -1801,7 +1823,13 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 		}
 		break;
 	}
-
+	// case items in a switch statement
+	case AST_COND: {
+		child_0_is_self_determined = false; // child 0 gets its size from width / sign hint of the parent case statement
+		child_1_is_self_determined = true;  // child 1 (can be a block) does what it wants
+		reset_width_after_children = true;  // continues to next cond, so must reset width / sign
+		break;
+	}
 	case AST_TO_BITS:
 	case AST_TO_SIGNED:
 	case AST_TO_UNSIGNED:
@@ -1934,17 +1962,12 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 		}
 	}
 
-	if (type == AST_CONDX && children.size() > 0 && children.at(0)->type == AST_CONSTANT) {
-		for (auto &bit : children.at(0)->bits)
-			if (bit == State::Sz || bit == State::Sx)
-				bit = State::Sa;
-	}
-
-	if (type == AST_CONDZ && children.size() > 0 && children.at(0)->type == AST_CONSTANT) {
-		for (auto &bit : children.at(0)->bits)
-			if (bit == State::Sz)
-				bit = State::Sa;
-	}
+	if (type == AST_CONDX || type == AST_CONDZ)
+		for (auto &child : children)
+			if (child->type == AST_CONSTANT)
+				for (auto &bit : child->bits)
+					if (bit == State::Sz || (type == AST_CONDX && bit == State::Sx))
+						bit = State::Sa;
 
 	if (const_fold && type == AST_CASE)
 	{
@@ -1992,7 +2015,20 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 		backup_memwr_visible = current_memwr_visible;
 		final_memwr_visible = current_memwr_visible;
 	}
-
+	// check for local objects in unnamed block
+	if (type == AST_BLOCK && str.empty())
+	{
+		for (size_t i = 0; i < children.size(); i++)
+			if (children[i]->type == AST_WIRE || children[i]->type == AST_MEMORY || children[i]->type == AST_PARAMETER || children[i]->type == AST_LOCALPARAM || children[i]->type == AST_TYPEDEF)
+			{
+				string errmsg = "";
+				if (flag_sv)
+					errmsg = "requires explicit begin-end wrap";
+				else
+					errmsg = "is only supported in SystemVerilog mode";
+				children[i]->input_error("Local declaration in unnamed block %s!\n", errmsg);
+			}
+	}
 	// simplify all children first
 	// (iterate by index as e.g. auto wires can add new children in the process)
 	for (size_t i = 0; i < children.size(); i++) {
@@ -2810,16 +2846,6 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 		did_something = true;
 	}
 
-	// check for local objects in unnamed block
-	if (type == AST_BLOCK && str.empty())
-	{
-		for (size_t i = 0; i < children.size(); i++)
-			if (children[i]->type == AST_WIRE || children[i]->type == AST_MEMORY || children[i]->type == AST_PARAMETER || children[i]->type == AST_LOCALPARAM || children[i]->type == AST_TYPEDEF)
-			{
-				log_assert(!sv_mode_but_global_and_used_for_literally_one_condition);
-				children[i]->input_error("Local declaration in unnamed block is only supported in SystemVerilog mode!\n");
-			}
-	}
 
 	// transform block with name
 	if (type == AST_BLOCK && !str.empty())
@@ -4076,6 +4102,9 @@ skip_dynamic_range_lvalue_expansion:;
 					if (!id_ast)
 						input_error("Failed to resolve identifier %s for width detection!\n", buf->str);
 
+					if (id_ast->type == AST_AUTOWIRE)
+						log_file_warning(location.to_loc(), "Identifier `%s' is implicitly declared.\n", buf->str);
+
 					if (id_ast->type == AST_WIRE || id_ast->type == AST_MEMORY) {
 						// Check for item in packed struct / union
 						AstNode *item_node = buf->get_struct_member();
@@ -4268,6 +4297,8 @@ skip_dynamic_range_lvalue_expansion:;
 					newNode = std::make_unique<AstNode>(location, AST_ADD, std::move(newNode), std::move(or_node));
 				}
 
+				// $countbits and $countones return int (IEEE 1800-2017 20.9)
+				newNode = std::make_unique<AstNode>(location, AST_TO_SIGNED, std::move(newNode));
 				goto apply_newNode;
 			}
 
@@ -5159,6 +5190,11 @@ void AstNode::expand_genblock(const std::string &prefix)
 		case AST_TYPEDEF:
 		case AST_ENUM_ITEM:
 		case AST_GENVAR:
+		case AST_ASSERT:
+		case AST_ASSUME:
+		case AST_LIVE:
+		case AST_FAIR:
+		case AST_COVER:
 			prefix_node(child);
 			break;
 
@@ -5256,7 +5292,8 @@ void AstNode::expand_genblock(const std::string &prefix)
 					} else if (flag_autowire || identifier_str == "\\$global_clock") {
 						auto auto_wire = std::make_unique<AstNode>(child->location, AST_AUTOWIRE);
 						auto_wire->str = identifier_str;
-						children.push_back(std::move(auto_wire));
+						prefix_node(auto_wire.get());
+						current_ast_mod->children.push_back(std::move(auto_wire));
 					} else {
 						input_error("Identifier `%s' is implicitly declared and `default_nettype is set to none.\n", identifier_str.c_str());
 					}
@@ -6375,5 +6412,4 @@ std::string AstNode::try_pop_module_prefix() const
 	}
 	return str;
 }
-
 YOSYS_NAMESPACE_END

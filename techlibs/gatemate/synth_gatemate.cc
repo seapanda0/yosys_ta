@@ -228,7 +228,7 @@ struct SynthGateMatePass : public ScriptPass
 	{
 		if (check_label("begin"))
 		{
-			run("read_verilog -lib -specify +/gatemate/cells_sim.v +/gatemate/cells_bb.v");
+			run("read_verilog -lib -specify -DTIMING=1 +/gatemate/cells_sim.v +/gatemate/cells_bb.v");
 			run(stringf("hierarchy -check %s", help_mode ? "-top <top>" : top_opt));
 		}
 
@@ -252,6 +252,8 @@ struct SynthGateMatePass : public ScriptPass
 			run("peepopt");
 			run("opt_clean");
 			run("muxpack");
+			run("pmux2shiftx");
+			run("opt_clean");
 			run("share");
 			run("techmap -map +/cmp2lut.v -D LUT_WIDTH=4");
 			run("opt_expr");

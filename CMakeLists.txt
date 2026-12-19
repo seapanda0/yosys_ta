@@ -295,7 +295,7 @@ if (YOSYS_WITH_PYTHON)
 	find_package(PyosysEnv REQUIRED)
 	set_package_properties(PyosysEnv PROPERTIES
 		DESCRIPTION "Pyosys wrapper generator environment"
-		PURPOSE "Either 'uv' or 'pybind11>3,<4 cxxheaderparser'"
+		PURPOSE "Generating Python bindings"
 	)
 endif()
 
@@ -413,6 +413,9 @@ endif()
 
 # ABC submodule.
 if (YOSYS_ENABLE_ABC AND NOT YOSYS_ABC_EXECUTABLE)
+	if(CMAKE_C_BYTE_ORDER STREQUAL "BIG_ENDIAN")
+		message(FATAL_ERROR "ABC is known to silently produce incorrect netlists on big-endian architectures.")
+	endif()
 	set(YOSYS_ABC_INSTALL NO)
 	if (YOSYS_ABC_EXECUTABLE STREQUAL "" AND (YOSYS_INSTALL_DRIVER OR YOSYS_INSTALL_LIBRARY))
 		set(YOSYS_ABC_INSTALL YES)
@@ -476,7 +479,7 @@ if (YOSYS_INSTALL_DRIVER OR YOSYS_INSTALL_LIBRARY)
 endif()
 
 # Build SN binary part of ABC
-if (NOT MSVC AND NOT YOSYS_WITHOUT_SLANG)
+if (YOSYS_ENABLE_ABC AND NOT YOSYS_ABC_EXECUTABLE AND NOT MSVC AND NOT YOSYS_WITHOUT_SLANG)
 	block()
 		set(ABC_SOURCE_DIR "${YOSYS_CMAKE_SOURCE_DIR}/abc")
 		add_subdirectory(abc/tools/sn EXCLUDE_FROM_ALL)
@@ -561,6 +564,14 @@ set(makefile_depends
 )
 
 if (NOT YOSYS_BUILD_PYTHON_ONLY AND YOSYS_ENABLE_UNIT_TESTS)
+	set(jobserver_warning)
+	if (NOT CMAKE_GENERATOR MATCHES "^(Unix|MinGW|MSYS) Makefiles$")
+		set(jobserver_warning
+			COMMAND ${CMAKE_COMMAND} -DGENERATOR=${CMAKE_GENERATOR}
+				-P ${YOSYS_CMAKE_SOURCE_DIR}/cmake/WarnNoJobserver.cmake
+		)
+	endif()
+
 	# Tests.
 	add_subdirectory(tests/unit)
 
@@ -571,6 +582,7 @@ if (NOT YOSYS_BUILD_PYTHON_ONLY AND YOSYS_ENABLE_UNIT_TESTS)
 	)
 
 	add_custom_target(test-vanilla
+		${jobserver_warning}
 		COMMAND make vanilla-test ${makefile_vars}
 			ENABLE_FUNCTIONAL_TESTS=$<IF:$<BOOL:${YOSYS_ENABLE_FUNCTIONAL_TESTS}>,1,0>
 		WORKING_DIRECTORY ${YOSYS_CMAKE_SOURCE_DIR}/tests
@@ -580,6 +592,7 @@ if (NOT YOSYS_BUILD_PYTHON_ONLY AND YOSYS_ENABLE_UNIT_TESTS)
 	)
 
 	add_custom_target(test-functional
+		${jobserver_warning}
 		COMMAND make functional ${makefile_vars}
 			ENABLE_FUNCTIONAL_TESTS=$<IF:$<BOOL:${YOSYS_ENABLE_FUNCTIONAL_TESTS}>,1,0>
 		WORKING_DIRECTORY ${YOSYS_CMAKE_SOURCE_DIR}/tests
@@ -594,9 +607,11 @@ if (NOT YOSYS_BUILD_PYTHON_ONLY AND YOSYS_ENABLE_UNIT_TESTS)
 
 	# Docs.
 	add_custom_target(docs-prepare
+		${jobserver_warning}
 		COMMAND make gen ${makefile_vars}
 		WORKING_DIRECTORY ${YOSYS_CMAKE_SOURCE_DIR}/docs
 		DEPENDS ${makefile_depends}
+		USES_TERMINAL
 		JOB_SERVER_AWARE TRUE
 	)
 	foreach (format html latexpdf)
@@ -604,12 +619,15 @@ if (NOT YOSYS_BUILD_PYTHON_ONLY AND YOSYS_ENABLE_UNIT_TESTS)
 			COMMAND make ${format}
 			WORKING_DIRECTORY ${YOSYS_CMAKE_SOURCE_DIR}/docs
 			DEPENDS docs-prepare
+			USES_TERMINAL
 		)
 	endforeach()
 	add_custom_target(test-docs
+		${jobserver_warning}
 		COMMAND make test ${makefile_vars}
 		WORKING_DIRECTORY ${YOSYS_CMAKE_SOURCE_DIR}/docs
 		DEPENDS ${makefile_depends}
+		USES_TERMINAL
 		JOB_SERVER_AWARE TRUE
 	)
 endif()
