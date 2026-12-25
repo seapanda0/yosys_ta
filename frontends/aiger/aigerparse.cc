@@ -61,6 +61,7 @@ struct ConstEvalAig
 	dict<RTLIL::SigBit, RTLIL::State> values_map;
 	dict<RTLIL::SigBit, RTLIL::Cell*> sig2driver;
 	dict<SigBit, pool<RTLIL::SigBit>> sig2deps;
+	pool<RTLIL::SigBit> deps;
 
 	ConstEvalAig(RTLIL::Module *module) : module(module)
 	{
@@ -79,6 +80,7 @@ struct ConstEvalAig
 	{
 		values_map.clear();
 		sig2deps.clear();
+		deps.clear();
 	}
 
 	void set(RTLIL::SigBit sig, RTLIL::State value)
@@ -114,9 +116,17 @@ struct ConstEvalAig
 		}
 	}
 
-	void compute_deps(RTLIL::SigBit output, const pool<RTLIL::SigBit> &inputs)
+	template<bool DEPTH_LIMIT>
+	bool compute_deps(RTLIL::SigBit output, const pool<RTLIL::SigBit> &inputs, int depth = 50)
 	{
 		sig2deps[output].insert(output);
+		deps.insert(output);
+
+		if (DEPTH_LIMIT && depth < 0)
+			return false;
+
+		if (inputs.count(output) || sig2driver.count(output) == 0)
+			return true;
 
 		RTLIL::Cell *cell = sig2driver.at(output);
 		RTLIL::SigBit sig_a = cell->getPort(ID::A);
@@ -130,8 +140,8 @@ struct ConstEvalAig
 			sig2deps[sig_a].reserve(sig2deps[sig_a].size() + sig2deps[output].size());
 
 			sig2deps[sig_a].insert(sig2deps[output].begin(), sig2deps[output].end());
-			if (!inputs.count(sig_a))
-				compute_deps(sig_a, inputs);
+			if (!inputs.count(sig_a) && !compute_deps<DEPTH_LIMIT>(sig_a, inputs, depth - 1))
+				return false;
 		}
 
 		if (cell->type == ID($_AND_)) {
@@ -146,13 +156,15 @@ struct ConstEvalAig
 				sig2deps[sig_b].reserve(sig2deps[sig_b].size() + sig2deps[output].size());
 
 				sig2deps[sig_b].insert(sig2deps[output].begin(), sig2deps[output].end());
-				if (!inputs.count(sig_b))
-					compute_deps(sig_b, inputs);
+				if (!inputs.count(sig_b) && !compute_deps<DEPTH_LIMIT>(sig_b, inputs, depth - 1))
+					return false;
 			}
 		}
 		else if (cell->type != ID($_NOT_)) {
 			log_abort();
 		}
+
+		return true;
 	}
 
 	bool eval(RTLIL::Cell *cell)
@@ -361,8 +373,7 @@ RTLIL::Wire* AigerReader::getOrCreateNormalWire(RTLIL::Module *module, unsigned 
 	std::string name = stringf("$aiger%d$%d", aiger_autoidx, variable);
 	if (RTLIL::Wire *wire = module->wire(name))
 		return wire;
-	log_debug2("Creating %s\n", name);
-	return module->addWire(std::move(name));
+	return addVariableWire(module, std::move(name), variable);
 }
 
 RTLIL::Wire* AigerReader::getOrCreateInvertedWire(RTLIL::Module *module, unsigned variable)
@@ -370,12 +381,19 @@ RTLIL::Wire* AigerReader::getOrCreateInvertedWire(RTLIL::Module *module, unsigne
 	std::string name = stringf("$aiger%d$%db", aiger_autoidx, variable);
 	if (RTLIL::Wire *wire = module->wire(name))
 		return wire;
-	log_debug2("Creating %s\n", name);
-	RTLIL::Wire *inverted = module->addWire(std::move(name));
+	RTLIL::Wire *inverted = addVariableWire(module, std::move(name), variable);
 	RTLIL::Wire *normal = createWireIfNotExists(module, variable << 1);
 	log_debug2("Creating %s = ~%s\n", inverted->name, normal->name);
 	module->addNotGate(stringf("$not$aiger%d$%d", aiger_autoidx, variable), normal, inverted);
 	return inverted;
+}
+
+RTLIL::Wire* AigerReader::addVariableWire(RTLIL::Module *module, std::string name, unsigned variable)
+{
+	log_debug2("Creating %s\n", name.c_str());
+	RTLIL::Wire *wire = module->addWire(std::move(name));
+	wire_to_variable[wire] = variable;
+	return wire;
 }
 
 void AigerReader::parse_xaiger()
@@ -429,6 +447,10 @@ void AigerReader::parse_xaiger()
 	if (f.peek() == '\n')
 		f.get();
 
+	dict<RTLIL::Cell*, std::vector<int>> lut_sources;
+	std::vector<uint32_t> equivalences;
+	bool got_equivalences = false;
+
 	// Parse footer (comments, extensions)
 	for (int c = f.get(); c != EOF; c = f.get()) {
 		// XAIGER extensions
@@ -461,7 +483,7 @@ void AigerReader::parse_xaiger()
 				input_sig.reverse();
 				// TODO: Compute LUT mask from AIG in less than O(2 ** input_sig.size())
 				ce.clear();
-				ce.compute_deps(output_sig, input_sig.to_sigbit_pool());
+				ce.compute_deps</*DEPTH_LIMIT=*/false>(output_sig, input_sig.to_sigbit_pool());
 				RTLIL::Const lut_mask(RTLIL::State::Sx, 1 << GetSize(input_sig));
 				for (int j = 0; j < GetSize(lut_mask); ++j) {
 					int gray = j ^ (j >> 1);
@@ -475,7 +497,21 @@ void AigerReader::parse_xaiger()
 				RTLIL::Cell *output_cell = module->cell(stringf("$and$aiger%d$%d", aiger_autoidx, rootNodeID));
 				log_assert(output_cell);
 				module->remove(output_cell);
-				module->addLut(stringf("$lut$aiger%d$%d", aiger_autoidx, rootNodeID), input_sig, output_sig, std::move(lut_mask));
+				RTLIL::Cell *lut = module->addLut(stringf("$lut$aiger%d$%d", aiger_autoidx, rootNodeID), input_sig, output_sig, std::move(lut_mask));
+
+				auto sources_pool = pool<int>{};
+				for (auto literal : ce.deps) {
+					if (literal.is_wire()) {
+						log_assert(wire_to_variable.find(literal) != wire_to_variable.end());
+						sources_pool.insert(wire_to_variable.at(literal));
+					}
+				}
+
+				auto sources = std::vector<int>{};
+				for (auto source : sources_pool)
+					sources.push_back(source);
+
+				lut_sources[lut] = sources;
 			}
 		}
 		else if (c == 'M') { // cell 'M'apping
@@ -522,6 +558,7 @@ void AigerReader::parse_xaiger()
 				mapping_cells.push_back(std::move(mapping_cell));
 			}
 
+			ConstEvalAig ce(module);
 			for (unsigned i = 0; i < instanceNum; ++i) {
 				uint32_t cellID = parse_xaiger_literal(f);
 				uint32_t rootNodeID = parse_xaiger_literal(f);
@@ -533,6 +570,24 @@ void AigerReader::parse_xaiger()
 
 				RTLIL::Wire *output_sig = createWireIfNotExists(module, rootNodeID);
 				log_assert(output_sig);
+
+				RTLIL::Cell *cell = module->addCell(stringf("$sc$aiger%d$%d", aiger_autoidx, rootNodeID), mapping_cell.type);
+				cell->set_bool_attribute(ID::abc9_cell);
+				cell->setPort(mapping_cell.out, output_sig);
+
+				RTLIL::SigSpec input_sig;
+				for (unsigned j = 0; j < mapping_cell.ins.size(); ++j) {
+					auto nodeID = parse_xaiger_literal(f);
+					log_debug("M:    inPort=%s nodeID=%u\n", design->twines().unescaped_str(mapping_cell.ins.at(j)), nodeID);
+					RTLIL::Wire *input = createWireIfNotExists(module, nodeID);
+					cell->setPort(mapping_cell.ins.at(j), input);
+					input_sig.append(input);
+					if (auto it = aiger_wires.find(nodeID ^ 1); it != aiger_wires.end())
+						input_sig.append(it->second);
+				}
+
+				ce.clear();
+				bool compute_deps_success = ce.compute_deps</*DEPTH_LIMIT=*/true>(output_sig, input_sig.to_sigbit_pool());
 
 				{
 					std::string output_cell_name;
@@ -546,15 +601,22 @@ void AigerReader::parse_xaiger()
 					module->remove(output_cell);
 				}
 
-				RTLIL::Cell *cell = module->addCell(stringf("$sc$aiger%d$%d", aiger_autoidx, rootNodeID), mapping_cell.type);
-				cell->set_bool_attribute(ID::abc9_cell);
-				cell->setPort(mapping_cell.out, output_sig);
+				ce.sig2driver.erase(output_sig);
 
-				for (unsigned j = 0; j < mapping_cell.ins.size(); ++j) {
-					auto nodeID = parse_xaiger_literal(f);
-					log_debug("M:    inPort=%s nodeID=%u\n", design->twines().unescaped_str(mapping_cell.ins.at(j)), nodeID);
-					RTLIL::Wire *input_sig = createWireIfNotExists(module, nodeID);
-					cell->setPort(mapping_cell.ins.at(j), input_sig);
+				if (compute_deps_success) {
+					auto sources_pool = pool<int>{};
+					for (auto literal : ce.deps) {
+						if (literal.is_wire()) {
+							log_assert(wire_to_variable.find(literal) != wire_to_variable.end());
+							sources_pool.insert(wire_to_variable.at(literal));
+						}
+					}
+
+					auto sources = std::vector<int>{};
+					for (auto source : sources_pool)
+						sources.push_back(source);
+
+					lut_sources[cell] = sources;
 				}
 			}
 		}
@@ -608,13 +670,39 @@ void AigerReader::parse_xaiger()
 				boxes.emplace_back(cell);
 			}
 		}
-		else if (c == 'a' /* 'a'dditional AIG */ || c == 'i' /* 'i'nput arrival times */ || c == 'o' /* 'o'utput required times */) {
+		else if (c == 'y') { // equivalence classes
+			got_equivalences = true;
+
+			uint32_t entryCount = parse_xaiger_literal(f) / sizeof(uint32_t);
+			equivalences.clear();
+			for (unsigned i = 0; i < entryCount; i++) {
+				uint32_t entry;
+				// Surprise! This is native-endian not big-endian.
+				f.read(reinterpret_cast<char*>(&entry), sizeof(entry));
+				equivalences.push_back(entry);
+			}
+		}
+		else if (c == 'a' /* 'a'dditional AIG */ || c == 'i' /* 'i'nput arrival times */ || c == 'o' /* 'o'utput required times */ || c == 'q' /* choices */) {
 			uint32_t dataSize = parse_xaiger_literal(f);
 			f.ignore(dataSize);
 			log_debug("ignoring '%c'\n", c);
 		}
 		else {
 			break;
+		}
+	}
+
+	// The literals in `lut_sources` are from the ABC output design; map them to literals from the ABC input design for name recovery.
+	if (got_equivalences) {
+		for (auto &[lut, sources] : lut_sources) {
+			auto mapped_sources = std::vector<int>{};
+			for (auto source : sources) {
+				// if `source` is not equivalent to an input design node, skip it.
+				if (source >= GetSize(equivalences) || equivalences[source] == ~0u)
+					continue;
+				mapped_sources.push_back(equivalences[source]);
+			}
+			lut->set_intvec_attribute(ID::abc9_src, mapped_sources);
 		}
 	}
 

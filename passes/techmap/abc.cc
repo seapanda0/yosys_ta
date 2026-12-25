@@ -160,7 +160,7 @@ struct AbcSigVal {
 };
 
 // REUSE_YOSYS_ABC_PROCESSES only works when ABC is built with ENABLE_READLINE.
-#if defined(__linux__) && defined(YOSYS_ENABLE_SPAWN) && defined(YOSYS_ENABLE_READLINE)
+#if defined(__linux__) && defined(YOSYS_ENABLE_SPAWN) && defined(YOSYS_ENABLE_READLINE) && !defined(YOSYS_LINK_ABC)
 #define REUSE_YOSYS_ABC_PROCESSES
 #endif
 
@@ -976,12 +976,12 @@ void AbcModuleState::prepare_module(RTLIL::Design *design, RTLIL::Module *module
 		if (en_str.find(',') != std::string::npos) {
 			int pos = en_str.find(',');
 			arst_str = en_str.substr(pos+1);
-			arst_str = en_str.substr(0, pos);
+			en_str = en_str.substr(0, pos);
 		}
 		if (arst_str.find(',') != std::string::npos) {
 			int pos = arst_str.find(',');
 			srst_str = arst_str.substr(pos+1);
-			srst_str = arst_str.substr(0, pos);
+			arst_str = arst_str.substr(0, pos);
 		}
 		if (clk_str[0] == '!') {
 			clk_polarity = false;
@@ -1103,6 +1103,12 @@ void AbcModuleState::prepare_module(RTLIL::Design *design, RTLIL::Module *module
 		run_abc.abc_script += stringf("; dress \"%s/input.blif\"", run_abc.per_run_tempdir_name);
 	run_abc.abc_script += stringf("; write_blif %s/output.blif", run_abc.per_run_tempdir_name);
 	run_abc.abc_script = add_echos_to_abc_cmd(run_abc.abc_script);
+#ifdef YOSYS_LINK_ABC
+	// "set abcout -" fcloses (and thus flushes) the redirect files
+	run_abc.abc_script = stringf("set abcout \"%s/stdout.txt\"; set abcerr \"%s/stderr.txt\"; ",
+			run_abc.per_run_tempdir_name, run_abc.per_run_tempdir_name) + run_abc.abc_script +
+			"; set abcout -; set abcerr -";
+#endif
 #if defined(REUSE_YOSYS_ABC_PROCESSES)
 	if (config.is_yosys_abc())
 		run_abc.abc_script += "; echo; echo \"YOSYS_ABC_DONE\"\n";
@@ -1354,46 +1360,28 @@ void RunAbcState::run(ConcurrentStack<AbcProcess> &)
 		errno = 0;
 		abc_output_filter filt(*this, config.global_tempdir_name, per_run_tempdir_name, config.show_tempdir);
 #ifdef YOSYS_LINK_ABC
-		string temp_stdouterr_name = stringf("%s/stdouterr.txt", per_run_tempdir_name);
-		FILE *temp_stdouterr_w = fopen(temp_stdouterr_name.c_str(), "w");
-		if (temp_stdouterr_w == NULL)
-			logs.log_error("ABC: cannot open a temporary file for output redirection\n");
-		fflush(stdout);
-		fflush(stderr);
-		FILE *old_stdout = fopen(temp_stdouterr_name.c_str(), "r"); // need any fd for renumbering
-		FILE *old_stderr = fopen(temp_stdouterr_name.c_str(), "r"); // need any fd for renumbering
-#if defined(__wasm)
-#define fd_renumber(from, to) (void)__wasilibc_fd_renumber(from, to)
-#else
-#define fd_renumber(from, to) dup2(from, to)
-#endif
-		fd_renumber(fileno(stdout), fileno(old_stdout));
-		fd_renumber(fileno(stderr), fileno(old_stderr));
-		fd_renumber(fileno(temp_stdouterr_w), fileno(stdout));
-		fd_renumber(fileno(temp_stdouterr_w), fileno(stderr));
-		fclose(temp_stdouterr_w);
+		std::string abc_cmd = stringf("source %s", tmp_script_name);
 		// These needs to be mutable, supposedly due to getopt
 		char *abc_argv[5];
 		abc_argv[0] = strdup(config.exe_file.c_str());
 		abc_argv[1] = strdup("-s");
-		abc_argv[2] = strdup("-f");
-		abc_argv[3] = strdup(tmp_script_name.c_str());
+		// "-q" (quiet batch) instead of "-f": skips the "======== ABC command line" banner
+		abc_argv[2] = strdup("-q");
+		abc_argv[3] = strdup(abc_cmd.c_str());
 		abc_argv[4] = 0;
 		ret = abc::Abc_RealMain(4, abc_argv);
 		free(abc_argv[0]);
 		free(abc_argv[1]);
 		free(abc_argv[2]);
 		free(abc_argv[3]);
-		fflush(stdout);
-		fflush(stderr);
-		fd_renumber(fileno(old_stdout), fileno(stdout));
-		fd_renumber(fileno(old_stderr), fileno(stderr));
-		fclose(old_stdout);
-		fclose(old_stderr);
-		std::ifstream temp_stdouterr_r(temp_stdouterr_name);
-		for (std::string line; std::getline(temp_stdouterr_r, line); )
+		std::ifstream temp_out_r(stringf("%s/%s", per_run_tempdir_name, "stdout.txt"));
+		for (std::string line; std::getline(temp_out_r, line); )
 			filt.next_line(line + "\n");
-		temp_stdouterr_r.close();
+		temp_out_r.close();
+		std::ifstream temp_err_r(stringf("%s/%s", per_run_tempdir_name, "stderr.txt"));
+		for (std::string line; std::getline(temp_err_r, line); )
+			filt.next_line(line + "\n");
+		temp_err_r.close();
 		break;
 #else
 #if defined(REUSE_YOSYS_ABC_PROCESSES)
@@ -1514,7 +1502,7 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 
 	bool builtin_lib = run_abc.config.liberty_files.empty() && run_abc.config.genlib_files.empty();
 	RTLIL::Design mapped_design;
-	parse_blif(&mapped_design, ifs, builtin_lib ? ID(DFF) : ID(_dff_), map_autoidx);
+	parse_blif(&mapped_design, ifs, ID(_dff_), map_autoidx);
 
 	ifs.close();
 
@@ -1538,9 +1526,9 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 	dict<std::string, int> cell_stats;
 	for (auto c : mapped_mod->cells())
 	{
+		cell_stats[c->type.unescape()]++;
 		if (builtin_lib)
 		{
-			cell_stats[c->type.unescape()]++;
 			if (c->type.in(ID(ZERO), ID(ONE))) {
 				RTLIL::SigSig conn;
 				IdString name_y = remap_ref(module, c->getPort(ID::Y).as_wire()->name);
@@ -1558,130 +1546,7 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 				module->connect(conn);
 				continue;
 			}
-			if (c->type == ID(NOT)) {
-				RTLIL::Cell *cell = module->addCell(remap_ref(module, c->name), ID($_NOT_));
-				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
-				for (auto name : {ID::A, ID::Y}) {
-					IdString remapped_name = remap_ref(module, c->getPort(name).as_wire()->name);
-					cell->setPort(name, module->wire(remapped_name));
-				}
-				design->select(module, cell);
-				continue;
-			}
-			if (c->type.in(ID(AND), ID(OR), ID(XOR), ID(NAND), ID(NOR), ID(XNOR), ID(ANDNOT), ID(ORNOT))) {
-				RTLIL::Cell *cell = module->addCell(remap_ref(module, c->name), stringf("$_%s_", c->type.unescape()));
-				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
-				for (auto name : {ID::A, ID::B, ID::Y}) {
-					IdString remapped_name = remap_ref(module, c->getPort(name).as_wire()->name);
-					cell->setPort(name, module->wire(remapped_name));
-				}
-				design->select(module, cell);
-				continue;
-			}
-			if (c->type.in(ID(MUX), ID(NMUX))) {
-				RTLIL::Cell *cell = module->addCell(remap_ref(module, c->name), stringf("$_%s_", c->type.unescape()));
-				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
-				for (auto name : {ID::A, ID::B, ID::S, ID::Y}) {
-					IdString remapped_name = remap_ref(module, c->getPort(name).as_wire()->name);
-					cell->setPort(name, module->wire(remapped_name));
-				}
-				design->select(module, cell);
-				continue;
-			}
-			if (c->type == ID(MUX4)) {
-				RTLIL::Cell *cell = module->addCell(remap_ref(module, c->name), ID($_MUX4_));
-				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
-				for (auto name : {ID::A, ID::B, ID::C, ID::D, ID::S, ID::T, ID::Y}) {
-					IdString remapped_name = remap_ref(module, c->getPort(name).as_wire()->name);
-					cell->setPort(name, module->wire(remapped_name));
-				}
-				design->select(module, cell);
-				continue;
-			}
-			if (c->type == ID(MUX8)) {
-				RTLIL::Cell *cell = module->addCell(remap_ref(module, c->name), ID($_MUX8_));
-				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
-				for (auto name : {ID::A, ID::B, ID::C, ID::D, ID::E, ID::F, ID::G, ID::H, ID::S, ID::T, ID::U, ID::Y}) {
-					IdString remapped_name = remap_ref(module, c->getPort(name).as_wire()->name);
-					cell->setPort(name, module->wire(remapped_name));
-				}
-				design->select(module, cell);
-				continue;
-			}
-			if (c->type == ID(MUX16)) {
-				RTLIL::Cell *cell = module->addCell(remap_ref(module, c->name), ID($_MUX16_));
-				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
-				for (auto name : {ID::A, ID::B, ID::C, ID::D, ID::E, ID::F, ID::G, ID::H, ID::I, ID::J, ID::K,
-						ID::L, ID::M, ID::N, ID::O, ID::P, ID::S, ID::T, ID::U, ID::V, ID::Y}) {
-					IdString remapped_name = remap_ref(module, c->getPort(name).as_wire()->name);
-					cell->setPort(name, module->wire(remapped_name));
-				}
-				design->select(module, cell);
-				continue;
-			}
-			if (c->type.in(ID(AOI3), ID(OAI3))) {
-				RTLIL::Cell *cell = module->addCell(remap_ref(module, c->name), stringf("$_%s_", c->type.unescape()));
-				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
-				for (auto name : {ID::A, ID::B, ID::C, ID::Y}) {
-					IdString remapped_name = remap_ref(module, c->getPort(name).as_wire()->name);
-					cell->setPort(name, module->wire(remapped_name));
-				}
-				design->select(module, cell);
-				continue;
-			}
-			if (c->type.in(ID(AOI4), ID(OAI4))) {
-				RTLIL::Cell *cell = module->addCell(remap_ref(module, c->name), stringf("$_%s_", c->type.unescape()));
-				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
-				for (auto name : {ID::A, ID::B, ID::C, ID::D, ID::Y}) {
-					IdString remapped_name = remap_ref(module, c->getPort(name).as_wire()->name);
-					cell->setPort(name, module->wire(remapped_name));
-				}
-				design->select(module, cell);
-				continue;
-			}
-			if (c->type == ID(DFF)) {
-				log_assert(clk_sig.size() == 1);
-				FfData ff(module, &initvals, remap_ref(module, c->name));
-				ff.width = 1;
-				ff.is_fine = true;
-				ff.has_clk = true;
-				ff.pol_clk = clk_polarity;
-				ff.sig_clk = clk_sig;
-				if (en_sig.size() != 0) {
-					log_assert(en_sig.size() == 1);
-					ff.has_ce = true;
-					ff.pol_ce = en_polarity;
-					ff.sig_ce = en_sig;
-				}
-				RTLIL::Const init = mapped_initvals(c->getPort(ID::Q));
-				if (had_init)
-					ff.val_init = init;
-				else
-					ff.val_init = State::Sx;
-				if (arst_sig.size() != 0) {
-					log_assert(arst_sig.size() == 1);
-					ff.has_arst = true;
-					ff.pol_arst = arst_polarity;
-					ff.sig_arst = arst_sig;
-					ff.val_arst = init;
-				}
-				if (srst_sig.size() != 0) {
-					log_assert(srst_sig.size() == 1);
-					ff.has_srst = true;
-					ff.pol_srst = srst_polarity;
-					ff.sig_srst = srst_sig;
-					ff.val_srst = init;
-				}
-				ff.sig_d = module->wire(remap_ref(module, c->getPort(ID::D).as_wire()->name));
-				ff.sig_q = module->wire(remap_ref(module, c->getPort(ID::Q).as_wire()->name));
-				RTLIL::Cell *cell = ff.emit();
-				if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
-				design->select(module, cell);
-				continue;
-			}
 		}
-		else
-			cell_stats[c->type.unescape()]++;
 
 		if (c->type.in(ID(_const0_), ID(_const1_))) {
 			RTLIL::SigSig conn;
@@ -1701,6 +1566,7 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 			ff.sig_clk = clk_sig;
 			if (en_sig.size() != 0) {
 				log_assert(en_sig.size() == 1);
+				ff.has_ce = true;
 				ff.pol_ce = en_polarity;
 				ff.sig_ce = en_sig;
 			}
@@ -1711,12 +1577,14 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 				ff.val_init = State::Sx;
 			if (arst_sig.size() != 0) {
 				log_assert(arst_sig.size() == 1);
+				ff.has_arst = true;
 				ff.pol_arst = arst_polarity;
 				ff.sig_arst = arst_sig;
 				ff.val_arst = init;
 			}
 			if (srst_sig.size() != 0) {
 				log_assert(srst_sig.size() == 1);
+				ff.has_srst = true;
 				ff.pol_srst = srst_polarity;
 				ff.sig_srst = srst_sig;
 				ff.val_srst = init;
@@ -1736,7 +1604,13 @@ void AbcModuleState::extract(RTLIL::Design *design, RTLIL::Module *module)
 			continue;
 		}
 
-		RTLIL::Cell *cell = module->addCell(remap_ref(module, c->name), module->twines().copy_from(mapped_design.twines(), c->type));
+		RTLIL::IdString type;
+		if (builtin_lib && c->type.in(ID(NOT), ID(AND), ID(NAND), ID(OR), ID(NOR), ID(XOR), ID(XNOR), ID(ANDNOT), ID(ORNOT),
+				ID(AOI3), ID(OAI3), ID(AOI4), ID(OAI4), ID(MUX), ID(NMUX), ID(MUX4), ID(MUX8), ID(MUX16)))
+			type = module->twines().add(stringf("$_%s_", c->type.unescape()));
+		else
+			type = module->twines().copy_from(mapped_design.twines(), c->type);
+		RTLIL::Cell *cell = module->addCell(remap_ref(module, c->name), type);
 		if (markgroups) cell->attributes[ID::abcgroup] = map_autoidx;
 		RTLIL::copy_attr_dict(cell->parameters, c->parameters, c->module->design, module->design);
 		for (auto &conn : c->connections()) {
@@ -1960,7 +1834,7 @@ struct AbcPass : public Pass {
 		log("        clock domains are automatically partitioned in clock domains and each\n");
 		log("        domain is passed through ABC independently.\n");
 		log("\n");
-		log("    -clk [!]<clock-signal-name>[,[!]<enable-signal-name>]\n");
+		log("    -clk [!]<clock-signal-name>[,[!]<enable-signal-name>[,[!]<arst-signal-name>[,[!]<srst-signal-name>]]]\n");
 		log("        use only the specified clock domain. this is like -dff, but only FF\n");
 		log("        cells that belong to the specified clock domain are used.\n");
 		log("\n");
@@ -2364,10 +2238,6 @@ struct AbcPass : public Pass {
 		emit_global_input_files(config);
 
 		int max_threads = INT_MAX;
-#ifdef YOSYS_LINK_ABC
-		// ABC does't support multithreaded calls so don't call it off the main thread.
-		max_threads = 0;
-#endif
 		int num_worker_threads = ThreadPool::pool_size(1, max_threads);
 		ConcurrentQueue<std::unique_ptr<AbcModuleState>> work_queue(num_worker_threads);
 		ConcurrentQueue<std::unique_ptr<AbcModuleState>> work_finished_queue;
